@@ -1,13 +1,22 @@
 {
   "name": "pi-questions-helper",
   "version": "0.1.0",
-  "description": "Draft replies to lengthy Pi agent responses by extracting questions, collecting answers, and preparing a prompt-editor reply.",
-  "keywords": ["pi-package", "pi", "extension", "questions", "reply-draft"],
-  "author": "rsilva",
+  "description": "Answer questions from lengthy pi agent responses in an interactive widget.",
+  "keywords": ["pi-package", "pi", "extension", "questions", "reply-draft", "qna"],
+  "author": "surfdude75",
   "license": "MIT",
-  "files": ["extensions", "README.md", "package.json"],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/surfdude75/pi-questions-helper.git"
+  },
+  "homepage": "https://github.com/surfdude75/pi-questions-helper",
+  "bugs": {
+    "url": "https://github.com/surfdude75/pi-questions-helper/issues"
+  },
+  "files": ["extensions", "assets", "README.md", "LICENSE", "package.json"],
   "pi": {
-    "extensions": ["./extensions"]
+    "extensions": ["./extensions"],
+    "image": "https://raw.githubusercontent.com/surfdude75/pi-questions-helper/refs/heads/master/assets/preview.png"
   },
   "peerDependencies": {
     "@mariozechner/pi-ai": "*",

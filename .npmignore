@@ -1,0 +1,12 @@
+# Development-only files
+.git/
+.pi/
+node_modules/
+test-prompts/
+assets/
+*.log
+*.tsbuildinfo
+
+# Local/generated artifacts
+extensions/*.js
+extensions/*.js.map
