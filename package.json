@@ -1,0 +1,17 @@
+{
+  "name": "pi-questions-helper",
+  "version": "0.1.0",
+  "description": "Draft replies to lengthy Pi agent responses by extracting questions, collecting answers, and preparing a prompt-editor reply.",
+  "keywords": ["pi-package", "pi", "extension", "questions", "reply-draft"],
+  "author": "rsilva",
+  "license": "MIT",
+  "files": ["extensions", "README.md", "package.json"],
+  "pi": {
+    "extensions": ["./extensions"]
+  },
+  "peerDependencies": {
+    "@mariozechner/pi-ai": "*",
+    "@mariozechner/pi-coding-agent": "*",
+    "@mariozechner/pi-tui": "*"
+  }
+}
