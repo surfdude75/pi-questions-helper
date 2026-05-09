@@ -32,11 +32,17 @@ type ContextPair = {
   lastAssistantReply: string;
 };
 
+type DraftOption = {
+  text: string;
+  recommended?: boolean;
+  recommendationReason?: string;
+};
+
 type DraftQuestion = {
   id: string;
   question: string;
   context?: string;
-  options?: string[];
+  options?: DraftOption[];
 };
 
 type DraftAnswer = {
@@ -138,8 +144,11 @@ const QUESTION_EXTRACTOR_SYSTEM_PROMPT = [
   "- Do not summarize the whole assistant reply.",
   "- Do not invent questions.",
   "- If one sentence contains multiple distinct questions, split them into separate entries.",
-  "- Only include options when the assistant reply explicitly states or clearly implies a small set of alternatives.",
+  "- Include options when the assistant gives alternatives or recommends a concrete answer.",
   "- Do not create generic alternatives yourself. Do not add yes/no options unless yes/no choices are explicit.",
+  "- Mark an option as recommended when the assistant indicates it recommends, suggests, prefers, or would choose that answer.",
+  "- Recommendations may appear near the question or later in the reply, including at the end.",
+  "- Include a recommendation reason only when the assistant provides one.",
   "- If there are no questions requiring user input, return an empty array.",
   "- Return only the required marker-delimited JSON.",
 ].join("\n");
@@ -506,16 +515,22 @@ function buildQuestionExtractionPrompt(context: ContextPair): string {
     "    \"id\": \"q1\",",
     "    \"question\": \"exact question text\",",
     "    \"context\": \"short exact surrounding context if useful\",",
-    "    \"options\": [\"exact alternative text only when explicitly present or clearly implied\"]",
+    "    \"options\": [",
+    "      {",
+    "        \"text\": \"exact alternative text only when explicitly present or clearly implied\",",
+    "        \"recommended\": true,",
+    "        \"recommendationReason\": \"reason only for a recommended option; omit otherwise\"",
+    "      }",
+    "    ]",
     "  }",
     "]",
     "QUESTIONS_JSON_END",
     "",
-    "Options rules:",
-    "- Only include options when the assistant itself gives a small set of alternatives, such as 'X or Y' or a list.",
-    "- Do not create alternatives yourself.",
-    "- Do not add generic yes/no options unless yes/no is explicitly presented as the choice.",
-    "- Omit options for open-ended questions.",
+    "Schema notes:",
+    "- Follow the system rules for options and recommendations.",
+    "- Inspect the entire assistant reply; recommendations may appear at the end instead of near the question.",
+    "- Omit options for open-ended questions unless the assistant recommends a concrete answer.",
+    "- Omit recommendationReason unless the assistant gave a reason for the recommended choice.",
     "",
     "PREVIOUS_USER_PROMPT_START",
     context.lastUserPrompt,
@@ -530,6 +545,112 @@ function buildQuestionExtractionPrompt(context: ContextPair): string {
 function extractMarkerBlock(text: string, start: string, end: string): string | undefined {
   const pattern = new RegExp(`${start}\\s*([\\s\\S]*?)\\s*${end}`, "i");
   return text.match(pattern)?.[1]?.trim();
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function booleanish(value: unknown): boolean {
+  if (value === true) return true;
+  if (typeof value !== "string") return false;
+  return ["true", "yes", "recommended"].includes(value.trim().toLowerCase());
+}
+
+function normalizeOptionText(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function parseDraftOptions(options: unknown): DraftOption[] | undefined {
+  if (!Array.isArray(options)) return undefined;
+
+  const parsed = options
+    .map((option): DraftOption | undefined => {
+      if (typeof option === "string") {
+        const text = option.trim();
+        return text ? { text } : undefined;
+      }
+      if (!option || typeof option !== "object") return undefined;
+
+      const candidate = option as {
+        text?: unknown;
+        value?: unknown;
+        option?: unknown;
+        answer?: unknown;
+        recommended?: unknown;
+        recommendationReason?: unknown;
+        recommendedReason?: unknown;
+        reason?: unknown;
+      };
+      const text =
+        nonEmptyString(candidate.text) ??
+        nonEmptyString(candidate.value) ??
+        nonEmptyString(candidate.option) ??
+        nonEmptyString(candidate.answer);
+      if (!text) return undefined;
+
+      const recommendationReason =
+        nonEmptyString(candidate.recommendationReason) ??
+        nonEmptyString(candidate.recommendedReason) ??
+        nonEmptyString(candidate.reason);
+
+      return {
+        text,
+        recommended: booleanish(candidate.recommended) || undefined,
+        recommendationReason,
+      };
+    })
+    .filter((option): option is DraftOption => option !== undefined);
+
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+function parseRecommendationIndex(value: unknown, optionCount: number): number | undefined {
+  const numericValue = typeof value === "number" ? value : typeof value === "string" ? Number.parseInt(value, 10) : NaN;
+  if (!Number.isInteger(numericValue)) return undefined;
+
+  const oneBasedIndex = numericValue - 1;
+  if (oneBasedIndex >= 0 && oneBasedIndex < optionCount) return oneBasedIndex;
+  if (numericValue >= 0 && numericValue < optionCount) return numericValue;
+  return undefined;
+}
+
+function applyQuestionLevelRecommendation(options: DraftOption[] | undefined, candidate: {
+  recommendedOption?: unknown;
+  recommendedAnswer?: unknown;
+  recommendedOptionIndex?: unknown;
+  recommendationReason?: unknown;
+  recommendedReason?: unknown;
+}): DraftOption[] | undefined {
+  const reason = nonEmptyString(candidate.recommendationReason) ?? nonEmptyString(candidate.recommendedReason);
+  const recommendedText = nonEmptyString(candidate.recommendedOption) ?? nonEmptyString(candidate.recommendedAnswer);
+
+  if (!options?.length) {
+    return recommendedText
+      ? [{ text: recommendedText, recommended: true, recommendationReason: reason }]
+      : options;
+  }
+
+  const hasRecommendedOption = options.some((option) => option.recommended);
+  let recommendedIndex = hasRecommendedOption
+    ? undefined
+    : parseRecommendationIndex(candidate.recommendedOptionIndex, options.length);
+
+  if (recommendedIndex === undefined && !hasRecommendedOption) {
+    const normalizedRecommendation = recommendedText ? normalizeOptionText(recommendedText) : undefined;
+    if (normalizedRecommendation) {
+      recommendedIndex = options.findIndex((option) => normalizeOptionText(option.text) === normalizedRecommendation);
+    }
+  }
+
+  return options.map((option, index) => {
+    const recommended = option.recommended || index === recommendedIndex;
+    return {
+      ...option,
+      recommended: recommended || undefined,
+      recommendationReason: recommended ? option.recommendationReason ?? reason : option.recommendationReason,
+    };
+  });
 }
 
 function parseQuestions(text: string): DraftQuestion[] {
@@ -549,18 +670,21 @@ function parseQuestions(text: string): DraftQuestion[] {
         question?: unknown;
         context?: unknown;
         options?: unknown;
+        recommendedOption?: unknown;
+        recommendedAnswer?: unknown;
+        recommendedOptionIndex?: unknown;
+        recommendationReason?: unknown;
+        recommendedReason?: unknown;
       };
       if (typeof candidate.question !== "string" || !candidate.question.trim()) return undefined;
 
-      const options = Array.isArray(candidate.options)
-        ? candidate.options.filter((option): option is string => typeof option === "string" && option.trim().length > 0)
-        : undefined;
+      const options = applyQuestionLevelRecommendation(parseDraftOptions(candidate.options), candidate);
 
       return {
         id: typeof candidate.id === "string" && candidate.id.trim() ? candidate.id.trim() : `q${index + 1}`,
         question: candidate.question.trim(),
         context: typeof candidate.context === "string" && candidate.context.trim() ? candidate.context.trim() : undefined,
-        options: options && options.length > 0 ? options : undefined,
+        options,
       };
     })
     .filter((question): question is DraftQuestion => question !== undefined);
@@ -625,12 +749,12 @@ async function runHelperSession(
       text: getLastAssistantMessageText(session.messages),
       tokens: stats
         ? {
-            input: stats.tokens.input,
-            output: stats.tokens.output,
-            cacheRead: stats.tokens.cacheRead,
-            cacheWrite: stats.tokens.cacheWrite,
-            total: stats.tokens.total,
-          }
+          input: stats.tokens.input,
+          output: stats.tokens.output,
+          cacheRead: stats.tokens.cacheRead,
+          cacheWrite: stats.tokens.cacheWrite,
+          total: stats.tokens.total,
+        }
         : undefined,
       cost: stats?.cost,
     };
@@ -646,7 +770,7 @@ async function runWithLoader<T>(
 ): Promise<LoaderResult<T>> {
   if (!ctx.hasUI) {
     try {
-      return { status: "ok", value: await work(() => {}) };
+      return { status: "ok", value: await work(() => { }) };
     } catch (error) {
       return { status: "error", error };
     }
@@ -795,9 +919,12 @@ async function collectAnswers(
         const optionIndex = Number.parseInt(trimmed, 10) - 1;
         const option = question.options[optionIndex];
         if (option) {
-          selectedAlternative = { questionId: question.id, text: option };
-          alternativeMessage = `Selected alternative ${optionIndex + 1}. Press Enter again to submit, or edit first.`;
-          editor.setText(option);
+          const insertedText = option.text;
+          selectedAlternative = { questionId: question.id, text: insertedText };
+          alternativeMessage = option.recommended
+            ? `Selected recommended alternative ${optionIndex + 1}. Press Enter again to submit, or edit first.`
+            : `Selected alternative ${optionIndex + 1}. Press Enter again to submit, or edit first.`;
+          editor.setText(insertedText);
           refresh();
           return;
         }
@@ -883,11 +1010,15 @@ async function collectAnswers(
 
       if (question.options?.length) {
         lines.push("");
-        add(theme.fg("muted", "Alternatives mentioned by the assistant:"));
-        question.options.forEach((option, optionIndex) =>
-          addWrappedLine(lines, width, theme.fg("muted", `${optionIndex + 1}. ${option}`), " "),
-        );
-        add(theme.fg("dim", "Type a number and press Enter to copy an alternative into your answer."));
+        add(theme.fg("muted", "Alternatives/recommendations mentioned by the assistant:"));
+        question.options.forEach((option, optionIndex) => {
+          const label = `${optionIndex + 1}. ${option.text}${option.recommended ? " (recommended)" : ""}`;
+          addWrappedLine(lines, width, option.recommended ? theme.fg("accent", label) : theme.fg("muted", label), " ");
+          if (option.recommended && option.recommendationReason) {
+            addWrappedLine(lines, width, theme.fg("muted", `Reason: ${option.recommendationReason}`), "    ");
+          }
+        });
+        add(theme.fg("dim", "Type a number and press Enter to copy an item into your answer."));
       }
 
       if (alternativeMessage) {
@@ -905,7 +1036,7 @@ async function collectAnswers(
         theme.fg(
           "dim",
           question.options?.length
-            ? "Enter save/next • number+Enter copy alternative • Shift+Enter newline • Esc cancel"
+            ? "Enter save/next • number+Enter copy item • Shift+Enter newline • Esc cancel"
             : "Enter save/next • Shift+Enter newline • Esc cancel",
         ),
       );
@@ -1178,8 +1309,8 @@ export default function questionsHelperExtension(pi: ExtensionAPI) {
         } catch (error) {
           const modelLabel = formatModelLabel(
             (resolved?.info as { name?: string; provider?: string; id?: string } | undefined) ??
-              (resolved?.model as { name?: string; provider?: string; id?: string } | undefined) ??
-              ctx.model,
+            (resolved?.model as { name?: string; provider?: string; id?: string } | undefined) ??
+            ctx.model,
           );
           notifyOrWrite(
             ctx,

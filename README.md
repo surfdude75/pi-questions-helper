@@ -33,10 +33,12 @@ Show status or help:
 The question reply interface shows the helper model, thinking level, token
 usage, and cost for the question extraction run.
 
-When the assistant explicitly provides alternatives, the helper shows them as a
-numbered list. Type a number and press Enter to copy that alternative into the
-answer editor, then press Enter again to submit it or edit it first. You can
-always ignore the alternatives and type a direct answer instead.
+When the assistant explicitly provides alternatives or a recommended answer,
+the helper shows them as a numbered list. If the assistant explicitly
+recommended one of the items, the helper marks it and shows the reason when one
+was given. Type a number and press Enter to copy that item into the answer
+editor, then press Enter again to submit it or edit it first. You can always
+ignore the list and type a direct answer instead.
 
 ## Output
 
