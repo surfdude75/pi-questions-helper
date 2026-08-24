@@ -25,6 +25,7 @@ type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh";
 type QuestionsHelperState = {
   helperModel?: string;
   helperThinking: ThinkingLevel;
+  autoOpen: boolean;
 };
 
 type ContextPair = {
@@ -110,7 +111,9 @@ const ROOT_COMMAND_OPTIONS = [
   "help",
   "model",
   "thinking",
+  "auto",
 ] as const;
+const AUTO_OPEN_OPTIONS = ["on", "off"] as const;
 const THINKING_LEVEL_OPTIONS = ["off", "minimal", "low", "medium", "high", "xhigh"] as const;
 const AUTO_HELPER_MODEL_CANDIDATES = [
   "haiku",
@@ -233,10 +236,53 @@ function getLastAssistantMessageText(messages: Array<{ role?: string; content?: 
   return "";
 }
 
+/**
+ * Deterministic, LLM-free question detection.
+ *
+ * questionCount: lines ending with "?" (after trimming trailing whitespace).
+ * hasAlternatives: at least two list items that look like options
+ *   (e.g. "- a) …", "b) …", "1. …", "2. …").
+ */
+function detectQuestions(text: string): { questionCount: number; hasAlternatives: boolean } {
+  let questionCount = 0;
+  let optionCount = 0;
+
+  const lines = text.split("\n");
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    // Strip trailing markdown emphasis/formatting (e.g. "**…?**") before
+    // checking for a trailing question mark.
+    const content = line.replace(/[`*_~#>"')\]}]+\s*$/, "").trim();
+    if (content.endsWith("?")) {
+      questionCount += 1;
+    }
+
+    const optionPattern =
+      /^[-*•]?\s*(?:[a-zA-Z]|\([a-zA-Z]\))[).]\s*\S/;
+    const numberPattern = /^[-*•]?\s*\d+[).]\s*\S/;
+    if (optionPattern.test(line) || numberPattern.test(line)) {
+      optionCount += 1;
+    }
+  }
+
+  return {
+    questionCount,
+    hasAlternatives: optionCount >= 2,
+  };
+}
+
+function shouldAutoOpen(text: string): boolean {
+  const { questionCount, hasAlternatives } = detectQuestions(text);
+  return questionCount >= 2 || (questionCount >= 1 && hasAlternatives);
+}
+
 function readState(ctx: ExtensionContext): QuestionsHelperState {
   let state: QuestionsHelperState = {
     helperModel: undefined,
     helperThinking: DEFAULT_THINKING,
+    autoOpen: true,
   };
 
   const branch = ctx.sessionManager.getBranch() as Array<{
@@ -257,6 +303,9 @@ function readState(ctx: ExtensionContext): QuestionsHelperState {
     }
     if (typeof data?.helperThinking === "string" && isThinkingLevel(data.helperThinking)) {
       state = { ...state, helperThinking: data.helperThinking };
+    }
+    if (typeof data?.autoOpen === "boolean") {
+      state = { ...state, autoOpen: data.autoOpen };
     }
   }
 
@@ -289,7 +338,7 @@ function updateStatus(
 }
 
 function formatStatusText(state: QuestionsHelperState): string {
-  return `questions-helper: model=${state.helperModel ?? "auto"}, thinking=${state.helperThinking}`;
+  return `questions-helper: model=${state.helperModel ?? "auto"}, thinking=${state.helperThinking}, auto=${state.autoOpen ? "on" : "off"}`;
 }
 
 function buildHelpText(state: QuestionsHelperState): string {
@@ -302,10 +351,13 @@ function buildHelpText(state: QuestionsHelperState): string {
     `  /${COMMAND} model auto`,
     `  /${COMMAND} model <model-pattern>`,
     `  /${COMMAND} thinking off|minimal|low|medium|high|xhigh`,
+    `  /${COMMAND} auto on|off`,
     "",
     `Current helper model: ${state.helperModel ?? "auto"}`,
     `Current helper thinking: ${state.helperThinking}`,
+    `Auto-open: ${state.autoOpen ? "on" : "off"}`,
     "",
+    "Auto-open: after the agent settles, a deterministic (LLM-free) check opens the helper when the reply contains at least two questions, or one question with alternatives.",
     "The helper inserts the exact extracted questions and your answers into the prompt editor.",
     "The helper uses isolated in-memory sessions with no tools, extensions, skills, prompt templates, or context files.",
     "The prepared reply is only loaded into the editor; it is not submitted automatically.",
@@ -496,6 +548,14 @@ async function getCommandCompletions(prefix: string): Promise<AutocompleteItem[]
     return values.length > 0 ? values : null;
   }
 
+  if (tokens[0] === "auto") {
+    const valuePrefix = hasTrailingSpace ? "" : (tokens[1] ?? "");
+    const values = AUTO_OPEN_OPTIONS
+      .filter((value) => value.startsWith(valuePrefix))
+      .map((value) => ({ value: `auto ${value}`, label: `auto ${value}` }));
+    return values.length > 0 ? values : null;
+  }
+
   if (tokens[0] === "model") {
     return await getModelCommandCompletions(hasTrailingSpace ? "" : (tokens[1] ?? ""));
   }
@@ -503,9 +563,11 @@ async function getCommandCompletions(prefix: string): Promise<AutocompleteItem[]
   return null;
 }
 
-function buildQuestionExtractionPrompt(context: ContextPair): string {
+function buildQuestionExtractionPrompt(context: ContextPair, strict = false): string {
   return [
-    "Extract questions the user should answer from the assistant reply.",
+    strict
+      ? "STRICT MODE: You previously returned invalid JSON. Output NOTHING but the marker-delimited JSON array below — no prose, no explanations, no markdown code fences, no comments."
+      : "Extract questions the user should answer from the assistant reply.",
     "Use the previous user prompt only as context for understanding references.",
     "",
     "Return exactly this format:",
@@ -531,6 +593,8 @@ function buildQuestionExtractionPrompt(context: ContextPair): string {
     "- Inspect the entire assistant reply; recommendations may appear at the end instead of near the question.",
     "- Omit options for open-ended questions unless the assistant recommends a concrete answer.",
     "- Omit recommendationReason unless the assistant gave a reason for the recommended choice.",
+    "- Return ONLY the marker-delimited JSON array; no prose outside the markers and no markdown code fences.",
+    "- The JSON must be strictly valid: escape newlines as \\n, tabs as \\t, and double quotes as \\\" inside string values; never use trailing commas.",
     "",
     "PREVIOUS_USER_PROMPT_START",
     context.lastUserPrompt,
@@ -545,6 +609,155 @@ function buildQuestionExtractionPrompt(context: ContextPair): string {
 function extractMarkerBlock(text: string, start: string, end: string): string | undefined {
   const pattern = new RegExp(`${start}\\s*([\\s\\S]*?)\\s*${end}`, "i");
   return text.match(pattern)?.[1]?.trim();
+}
+
+function extractBalancedBlock(text: string, open: string, close: string): string | undefined {
+  const start = text.indexOf(open);
+  if (start < 0) return undefined;
+
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i]!;
+
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === open) {
+      depth += 1;
+      continue;
+    }
+    if (ch === close) {
+      depth -= 1;
+      if (depth === 0) {
+        return text.slice(start, i + 1);
+      }
+    }
+  }
+
+  return undefined;
+}
+
+function extractJsonBlock(text: string): string {
+  const trimmed = text.trim();
+  if (!trimmed) return trimmed;
+
+  const marked = extractMarkerBlock(text, "QUESTIONS_JSON_START", "QUESTIONS_JSON_END");
+  if (marked) return marked.trim();
+
+  const array = extractBalancedBlock(trimmed, "[", "]");
+  if (array !== undefined) return array;
+
+  const object = extractBalancedBlock(trimmed, "{", "}");
+  if (object !== undefined) return object;
+
+  return trimmed;
+}
+
+function repairJsonText(text: string): string {
+  let out = "";
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]!;
+
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === "\\") {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        // Decide whether this quote closes the string or is an unescaped
+        // quote inside the value. If the next non-whitespace character is a
+        // structural delimiter (or end of input), the quote terminates the
+        // string. Otherwise it is content and must be escaped.
+        let j = i + 1;
+        while (j < text.length && (text[j] === " " || text[j] === "\t" || text[j] === "\r" || text[j] === "\n")) {
+          j += 1;
+        }
+        const next = text[j];
+        if (next === undefined || next === ":" || next === "," || next === "}" || next === "]") {
+          out += ch;
+          inString = false;
+        } else {
+          out += '\\"';
+        }
+        continue;
+      }
+      if (ch === "\n") {
+        out += "\\n";
+        continue;
+      }
+      if (ch === "\r") {
+        out += "\\r";
+        continue;
+      }
+      if (ch === "\t") {
+        out += "\\t";
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+
+    if (ch === '"') {
+      out += ch;
+      inString = true;
+      continue;
+    }
+
+    if (ch === ",") {
+      let j = i + 1;
+      while (j < text.length && (text[j] === " " || text[j] === "\t" || text[j] === "\n" || text[j] === "\r")) {
+        j += 1;
+      }
+      if (text[j] === "}" || text[j] === "]") {
+        continue;
+      }
+    }
+
+    out += ch;
+  }
+
+  return out;
+}
+
+function parseJsonLenient(text: string): unknown {
+  const cleaned = text
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+
+  try {
+    return JSON.parse(cleaned);
+  } catch {
+    return JSON.parse(repairJsonText(cleaned));
+  }
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -654,9 +867,15 @@ function applyQuestionLevelRecommendation(options: DraftOption[] | undefined, ca
 }
 
 function parseQuestions(text: string): DraftQuestion[] {
-  const jsonText = extractMarkerBlock(text, "QUESTIONS_JSON_START", "QUESTIONS_JSON_END") ?? text.trim();
-  const cleaned = jsonText.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
-  const parsed = JSON.parse(cleaned) as unknown;
+  const jsonText = extractJsonBlock(text);
+
+  let parsed: unknown;
+  try {
+    parsed = parseJsonLenient(jsonText);
+  } catch (error) {
+    const cause = error instanceof Error ? error.message : String(error);
+    throw new Error(`question extractor returned invalid JSON (${cause})`, { cause: error });
+  }
 
   if (!Array.isArray(parsed)) {
     throw new Error("question extractor returned JSON that is not an array");
@@ -1056,36 +1275,71 @@ async function collectAnswers(
   });
 }
 
+async function writeDebugFile(text: string): Promise<void> {
+  try {
+    const fs = await import("node:fs");
+    fs.appendFileSync(
+      "/tmp/qh-debug.txt",
+      `\n===== ${new Date().toISOString()} =====\n${text}\n`,
+    );
+  } catch {
+    // Best-effort diagnostics only; never let logging break the flow.
+  }
+}
+
 async function extractQuestions(
   ctx: ExtensionContext,
   context: ContextPair,
   model: Model<any> | undefined,
   thinking: ThinkingLevel,
 ): Promise<{ questions: DraftQuestion[]; usage?: string; cost?: string }> {
-  const result = await runWithLoader(ctx, "Extracting questions…", (onSession) =>
-    runHelperSession(
-      ctx,
-      QUESTION_EXTRACTOR_SYSTEM_PROMPT,
-      buildQuestionExtractionPrompt(context),
-      model,
-      thinking,
-      onSession,
-    ),
-  );
+  const run = (strict: boolean) =>
+    runWithLoader(ctx, strict ? "Extracting questions (retry)…" : "Extracting questions…", (onSession) =>
+      runHelperSession(
+        ctx,
+        QUESTION_EXTRACTOR_SYSTEM_PROMPT,
+        buildQuestionExtractionPrompt(context, strict),
+        model,
+        thinking,
+        onSession,
+      ),
+    );
 
-  if (result.status === "cancelled") {
-    throw new Error("cancelled");
-  }
-  if (result.status === "error") {
-    throw result.error;
-  }
-
-  const questions = parseQuestions(result.value.text);
-  return {
-    questions,
-    usage: formatTokenUsage(result.value.tokens),
-    cost: formatCost(result.value.cost),
+  const resolve = (res: LoaderResult<HelperRunResult>): { questions: DraftQuestion[]; usage?: string; cost?: string } => {
+    if (res.status === "cancelled") {
+      throw new Error("cancelled");
+    }
+    if (res.status === "error") {
+      throw res.error;
+    }
+    return {
+      questions: parseQuestions(res.value.text),
+      usage: formatTokenUsage(res.value.tokens),
+      cost: formatCost(res.value.cost),
+    };
   };
+
+  const tryResolve = async (res: LoaderResult<HelperRunResult>) => {
+    try {
+      return resolve(res);
+    } catch (error) {
+      if (res.status === "ok") {
+        await writeDebugFile(res.value.text);
+      }
+      throw error;
+    }
+  };
+
+  let result = await run(false);
+  try {
+    return await tryResolve(result);
+  } catch (error) {
+    if (error instanceof Error && error.message === "cancelled") {
+      throw error;
+    }
+    result = await run(true);
+    return await tryResolve(result);
+  }
 }
 
 function notifyOrWrite(ctx: ExtensionContext, text: string, level: "info" | "warning" | "error" = "info"): void {
@@ -1102,6 +1356,7 @@ export default function questionsHelperExtension(pi: ExtensionAPI) {
   let state: QuestionsHelperState = {
     helperModel: undefined,
     helperThinking: DEFAULT_THINKING,
+    autoOpen: true,
   };
   let busy = false;
   let currentCtx: ExtensionContext | undefined;
@@ -1123,7 +1378,20 @@ export default function questionsHelperExtension(pi: ExtensionAPI) {
     if (ctx.hasUI) ctx.ui.setStatus(STATUS_KEY, undefined);
   });
 
-  const runDraftFlow = async (ctx: ExtensionCommandContext) => {
+  pi.on("agent_settled", async (_event, ctx) => {
+    if (!state.autoOpen) return;
+    if (busy) return;
+    if (!ctx.hasUI) return;
+
+    const context = findLastUserAndAssistant(ctx);
+    if (!context) return;
+
+    if (!shouldAutoOpen(context.lastAssistantReply)) return;
+
+    await runDraftFlow(ctx);
+  });
+
+  const runDraftFlow = async (ctx: ExtensionContext) => {
     if (!ctx.hasUI) {
       notifyOrWrite(ctx, "/questions-helper requires interactive mode.", "error");
       return;
@@ -1133,8 +1401,6 @@ export default function questionsHelperExtension(pi: ExtensionAPI) {
       notifyOrWrite(ctx, "Questions helper is already running.", "warning");
       return;
     }
-
-    await ctx.waitForIdle();
 
     const context = findLastUserAndAssistant(ctx);
     if (!context) {
@@ -1219,6 +1485,7 @@ export default function questionsHelperExtension(pi: ExtensionAPI) {
       const value = valueRaw ? normalizeCommand(valueRaw) : undefined;
 
       if (!action) {
+        await ctx.waitForIdle();
         await runDraftFlow(ctx);
         return;
       }
@@ -1326,7 +1593,36 @@ export default function questionsHelperExtension(pi: ExtensionAPI) {
         return;
       }
 
+      if (action === "auto") {
+        if (rest.length > 0) {
+          notifyOrWrite(ctx, `Usage: /${COMMAND} auto on|off`, "error");
+          return;
+        }
+        if (!value) {
+          notifyOrWrite(ctx, `questions-helper auto: ${state.autoOpen ? "on" : "off"}`, "info");
+          return;
+        }
+        if (value !== "on" && value !== "off") {
+          notifyOrWrite(ctx, `Unknown auto option: ${valueRaw}. Use on or off.`, "error");
+          return;
+        }
+
+        state = { ...state, autoOpen: value === "on" };
+        saveState();
+        notifyOrWrite(ctx, `questions-helper auto: ${state.autoOpen ? "on" : "off"}`, "info");
+        return;
+      }
+
       notifyOrWrite(ctx, `Unknown /${COMMAND} option: ${args}. Use /${COMMAND} help.`, "error");
+    },
+  });
+
+  pi.registerShortcut("alt+q", {
+    description: "Open questions helper",
+    handler: async (ctx) => {
+      currentCtx = ctx;
+      completionCtx = ctx;
+      await runDraftFlow(ctx);
     },
   });
 }
